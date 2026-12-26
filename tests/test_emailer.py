@@ -39,7 +39,9 @@ async def test_transactional_email_requires_resend_api_key(monkeypatch):
 async def test_transactional_email_uses_resend_sender_and_key(monkeypatch):
     provider = FakeProvider()
     monkeypatch.setenv("RESEND_API_KEY", "re_test_key")
-    monkeypatch.setenv("RESEND_FROM_EMAIL", "no-reply@xesma.com")
+    monkeypatch.delenv("RESEND_FROM_EMAIL", raising=False)
+    monkeypatch.setenv("EMAIL_FROM", "noreply@xesma.com")
+    monkeypatch.setenv("EMAIL_FROM_NAME", "xesma")
     monkeypatch.setattr(emailer, "get_provider", lambda: provider)
 
     result = await emailer.send_email(
@@ -49,7 +51,7 @@ async def test_transactional_email_uses_resend_sender_and_key(monkeypatch):
     )
 
     assert result == "email_123"
-    assert provider.payload["from"] == "xesma <no-reply@xesma.com>"
+    assert provider.payload["from"] == "xesma <noreply@xesma.com>"
     assert provider.payload["to"] == ["person@example.com"]
     assert isinstance(provider.idempotency_key, str)
     assert provider.idempotency_key
@@ -59,6 +61,7 @@ async def test_transactional_email_uses_resend_sender_and_key(monkeypatch):
 async def test_transactional_email_requires_a_verified_sender(monkeypatch):
     monkeypatch.setenv("RESEND_API_KEY", "re_test_key")
     monkeypatch.delenv("RESEND_FROM_EMAIL", raising=False)
+    monkeypatch.delenv("EMAIL_FROM", raising=False)
 
     with pytest.raises(HTTPException) as exc:
         await emailer.send_email(
@@ -68,7 +71,7 @@ async def test_transactional_email_requires_a_verified_sender(monkeypatch):
         )
 
     assert exc.value.status_code == 503
-    assert "RESEND_FROM_EMAIL" in exc.value.detail
+    assert "EMAIL_FROM" in exc.value.detail
 
 
 @pytest.mark.asyncio
