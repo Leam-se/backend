@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, APIRouter
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-from lib.db import archive_legacy_accounts, client, ensure_indexes  # noqa: E402
+from lib.db import archive_legacy_accounts, bind_client_to_running_loop, client, ensure_indexes  # noqa: E402
 import payments  # noqa: E402
 from routers import account, admin, auth, bio, crm, docs, email_api, email_public, sign_public, hr, xsm, marketplace  # noqa: E402
 from lib.email_service import worker_loop  # noqa: E402
@@ -20,19 +20,37 @@ from lib.security import SecurityHeadersMiddleware  # noqa: E402
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.index_task = asyncio.create_task(ensure_indexes())
-    app.state.legacy_task = asyncio.create_task(archive_legacy_accounts())
-    app.state.stripe_task = asyncio.create_task(payments.sync_catalog_on_startup())
-    app.state.email_worker = asyncio.create_task(worker_loop())
-    yield
-    for t in (app.state.index_task, app.state.stripe_task):
-        t.cancel()
-        with suppress(asyncio.CancelledError, Exception):
-            await t
-    client.close()
+    bind_client_to_running_loop()
+    background_tasks = {
+        "indexes": asyncio.create_task(ensure_indexes()),
+        "legacy_accounts": asyncio.create_task(archive_legacy_accounts()),
+        "stripe_catalog": asyncio.create_task(payments.sync_catalog_on_startup()),
+        "email_worker": asyncio.create_task(worker_loop()),
+    }
+    try:
+        yield
+    finally:
+        for task in background_tasks.values():
+            task.cancel()
+        results = await asyncio.gather(*background_tasks.values(), return_exceptions=True)
+        for (name, _), result in zip(background_tasks.items(), results):
+            if isinstance(result, Exception):
+                logger.error(
+                    "Background task %s failed during shutdown",
+                    name,
+                    exc_info=(type(result), result, result.__traceback__),
+                )
+        client.close()
 
 
 app = FastAPI(lifespan=lifespan, title="xesma API (api.xesma.com)")
+
+
+@app.get("/")
+async def health():
+    return {"status": "ok", "service": "xesma API"}
+
+
 api_router = APIRouter(prefix="/api")
 
 

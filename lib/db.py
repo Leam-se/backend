@@ -1,5 +1,6 @@
 """Shared Mongo handle — import `client`/`db` from here (server.py, routers, seed.py)."""
 
+import asyncio
 import logging
 import os
 from pathlib import Path
@@ -15,6 +16,12 @@ client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ["DB_NAME"]]
 
 logger = logging.getLogger(__name__)
+
+
+def bind_client_to_running_loop() -> None:
+    """Bind Motor's lazily initialized loop to the ASGI server's active loop."""
+    client._io_loop = asyncio.get_running_loop()
+
 
 # One entry per collection: every field a route filters, sorts, or dedupes on. Applied by ensure_indexes() at startup.
 INDEXES: dict[str, list[IndexModel]] = {
