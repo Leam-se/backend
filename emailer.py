@@ -10,7 +10,7 @@ from email_guard import _assert_safe_email
 from lib.email_provider import ProviderError, get_provider
 
 logger = logging.getLogger(__name__)
-DEFAULT_FROM_NAME = "xesma"
+EMAIL_FROM_NAME = (os.environ.get("EMAIL_FROM_NAME") or "xesma").strip()
 
 
 async def send_email(
@@ -30,7 +30,7 @@ async def send_email(
             "Configure EMAIL_FROM ou RESEND_FROM_EMAIL com um remetente verificado no Resend",
         )
 
-    from_name = (os.environ.get("EMAIL_FROM_NAME") or DEFAULT_FROM_NAME).strip()
+    from_name = (os.environ.get("EMAIL_FROM_NAME") or EMAIL_FROM_NAME).strip()
     payload = {
         "from": f"{from_name} <{from_email}>",
         "to": to,
