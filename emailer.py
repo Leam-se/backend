@@ -1,48 +1,63 @@
-"""Transactional email sent by xesma itself (signing invitations) through Emergent managed email.
-Separate from the Email API product, which sends customers' mail through their own provider key."""
+"""Transactional email sent by xesma itself through the configured Resend account."""
+
 import logging
 import os
+import secrets
 
-import httpx
 from fastapi import HTTPException
 
 from email_guard import _assert_safe_email
+from lib.email_provider import ProviderError, get_provider
 
 logger = logging.getLogger(__name__)
-# `or`, not a default= argument: the platform sets this to "" when it has no value.
-EMAIL_BASE = (os.environ.get("INTEGRATION_PROXY_URL") or "").strip() or "https://integrations.emergentagent.com"
 EMAIL_FROM_NAME = "xesma"
-EMAIL_REPLY_TO = None
-BILLING_CODES = ("insufficient_credits", "integration_disabled", "daily_limit_reached")
 
 
-async def send_email(*, to: list[str], subject: str, html: str, idempotency_key: str | None = None) -> str:
+async def send_email(
+    *, to: list[str], subject: str, html: str, idempotency_key: str | None = None
+) -> str:
     """Send one email; `html` comes from a server-side template (G4). Returns the provider id."""
     _assert_safe_email(subject, html)
-    key = os.environ.get("EMERGENT_EMAIL_KEY")
+    key = os.environ.get("RESEND_API_KEY", "").strip()
     if not key:
-        raise HTTPException(503, "O envio de e-mails ainda não está configurado")
-    payload = {"to": to, "subject": subject, "html": html, "from_name": EMAIL_FROM_NAME}
-    if EMAIL_REPLY_TO:
-        payload["contact_email"] = EMAIL_REPLY_TO
-    if idempotency_key:
-        payload["idempotency_key"] = idempotency_key
-    async with httpx.AsyncClient(timeout=30) as client:
-        resp = await client.post(f"{EMAIL_BASE.rstrip('/')}/api/v1/email/send",
-                                 headers={"X-Email-Key": key}, json=payload)
-    if resp.status_code == 202:
-        return resp.json().get("id", "")
+        raise HTTPException(503, "Configure RESEND_API_KEY no ambiente do backend")
+    from_email = os.environ.get("RESEND_FROM_EMAIL", "").strip()
+    if not from_email:
+        raise HTTPException(
+            503, "Configure RESEND_FROM_EMAIL com um remetente verificado no Resend"
+        )
+
+    payload = {
+        "from": f"{EMAIL_FROM_NAME} <{from_email}>",
+        "to": to,
+        "subject": subject,
+        "html": html,
+    }
+    if email_reply_to := os.environ.get("RESEND_REPLY_TO", "").strip():
+        payload["reply_to"] = email_reply_to
+
     try:
-        err = resp.json()
-    except ValueError:
-        err = {}
-    if err.get("code") in BILLING_CODES:
-        logger.warning("Email paused: %s: %s", err.get("code"), err.get("message", ""))
-        raise HTTPException(503, "Envio de e-mails temporariamente indisponível")
-    if resp.status_code == 422:
-        logger.warning("Email rejected: %s", err.get("error") or resp.text[:200])
-        raise HTTPException(422, "Não foi possível enviar para este endereço de e-mail")
-    if resp.status_code == 429:
-        raise HTTPException(429, "Muitos e-mails enviados, tente novamente em alguns minutos")
-    logger.error("Email send failed: %s %s", resp.status_code, resp.text[:200])
-    raise HTTPException(502, "Falha ao enviar o e-mail")
+        provider = get_provider()
+        return await provider.send(
+            payload, idempotency_key or secrets.token_urlsafe(32)
+        )
+    except ProviderError as exc:
+        if exc.status == 503:
+            logger.error("Resend provider is not configured or available")
+            raise HTTPException(
+                503,
+                "Configure EMAIL_PROVIDER=resend e verifique a disponibilidade do Resend",
+            ) from exc
+        if exc.status == 429:
+            logger.warning("Resend rate limit reached for transactional email")
+            raise HTTPException(
+                503, "O envio de e-mails está temporariamente limitado"
+            ) from exc
+        if exc.status in (401, 403, 422):
+            logger.error("Resend rejected a transactional email (HTTP %s)", exc.status)
+            raise HTTPException(
+                503,
+                "Resend recusou a chave ou o remetente; verifique a configuração no Resend",
+            ) from exc
+        logger.error("Resend transactional email failed (HTTP %s)", exc.status)
+        raise HTTPException(502, "Falha ao enviar o e-mail de confirmação") from exc
