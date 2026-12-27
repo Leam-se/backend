@@ -156,12 +156,17 @@ async def cancel_stripe_subscription(sub_id: str) -> None:
         await run_in_threadpool(stripe.Subscription.cancel, sub_id)
     except stripe.InvalidRequestError as e:
         if getattr(e, "code", None) == "resource_missing" or "canceled" in str(e).lower():
-            return
-        logger.error("Stripe cancel failed: %s", e)
-        raise HTTPException(502, "O Stripe não confirmou o cancelamento. Tente novamente.")
+            pass
+        else:
+            logger.error("Stripe cancel failed: %s", e)
+            raise HTTPException(502, "O Stripe não confirmou o cancelamento. Tente novamente.")
     except stripe.StripeError as e:
         logger.error("Stripe cancel failed: %s", e)
         raise HTTPException(502, "O Stripe não confirmou o cancelamento. Tente novamente.")
+    await db.payment_transactions.update_many(
+        {"stripe_subscription_id": sub_id},
+        {"$set": {"subscription_status": "canceled", "updated_at": now()}},
+    )
 
 
 @router.get("/payments/status/{session_id}", response_model=PaymentStatusOut)

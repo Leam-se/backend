@@ -1,7 +1,7 @@
 """Platform owner (admin): overview, users/companies, create accounts with password, suspend, grant/revoke plans."""
 import os
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from pymongo.errors import DuplicateKeyError
 
@@ -101,6 +101,96 @@ async def users(_=Depends(require_admin), q: str = "", status: str = ""):
         p["blocked"] = bool(p.get("blocked"))
         out.append(p)
     return out
+
+
+def billing_status(tx: dict) -> str:
+    if tx.get("payment_status") in ("failed", "requires_payment_method") or tx.get("status") == "failed":
+        return "failed"
+    if (
+        tx.get("subscription_status") in ("canceled", "unpaid", "incomplete_expired")
+        or tx.get("status") in ("canceled", "expired")
+    ):
+        return "canceled"
+    if tx.get("status") in ("refunded", "partially_refunded"):
+        return tx["status"]
+    if tx.get("payment_status") == "paid":
+        return "paid"
+    return "pending"
+
+
+@router.get("/billing/summary")
+async def billing_summary(_=Depends(require_admin)):
+    revenue = await db.payment_transactions.aggregate([
+        {"$match": {"payment_status": "paid"}},
+        {"$group": {
+            "_id": {"$toUpper": {"$ifNull": ["$currency", ""]}},
+            "amount_cents": {"$sum": "$amount_cents"},
+            "transactions": {"$sum": 1},
+        }},
+        {"$sort": {"_id": 1}},
+    ]).to_list(None)
+    return {
+        "paid": await db.payment_transactions.count_documents({"payment_status": "paid"}),
+        "pending": await db.payment_transactions.count_documents({"payment_status": "pending"}),
+        "failed": await db.payment_transactions.count_documents({
+            "$or": [
+                {"payment_status": {"$in": ["failed", "requires_payment_method"]}},
+                {"status": "failed"},
+            ],
+        }),
+        "canceled_subscriptions": await db.subscriptions.count_documents({"status": "canceled"}),
+        "revenue": [
+            {
+                "currency": item["_id"],
+                "amount_cents": item["amount_cents"],
+                "transactions": item["transactions"],
+            }
+            for item in revenue
+        ],
+    }
+
+
+@router.get("/billing/transactions")
+async def billing_transactions(
+    status: str = Query(default="all", pattern="^(all|paid|pending|canceled|failed)$"),
+    _=Depends(require_admin),
+):
+    filters = {
+        "paid": {"payment_status": "paid"},
+        "pending": {"payment_status": "pending"},
+        "failed": {"$or": [
+            {"payment_status": {"$in": ["failed", "requires_payment_method"]}},
+            {"status": "failed"},
+        ]},
+        "canceled": {"$or": [
+            {"subscription_status": {"$in": ["canceled", "unpaid", "incomplete_expired"]}},
+            {"status": {"$in": ["canceled", "expired"]}},
+        ]},
+    }
+    query = filters.get(status, {})
+    transactions = await db.payment_transactions.find(query, {"_id": 0}).sort("created_at", -1).limit(200).to_list(200)
+    user_ids = list({tx.get("user_id") for tx in transactions if tx.get("user_id")})
+    user_rows = await db.profiles.find(
+        {"user_id": {"$in": user_ids}},
+        {"_id": 0, "user_id": 1, "email": 1, "full_name": 1},
+    ).to_list(len(user_ids)) if user_ids else []
+    users_by_id = {user["user_id"]: user for user in user_rows}
+    return [
+        {
+            "session_id": tx["session_id"],
+            "user_email": users_by_id.get(tx.get("user_id"), {}).get("email", ""),
+            "user_name": users_by_id.get(tx.get("user_id"), {}).get("full_name", ""),
+            "product": tx.get("product", ""),
+            "plan_id": tx.get("plan_id", ""),
+            "interval": tx.get("interval", ""),
+            "status": billing_status(tx),
+            "amount_cents": tx.get("amount_cents", 0),
+            "currency": (tx.get("currency") or "").upper(),
+            "created_at": tx.get("created_at"),
+            "updated_at": tx.get("updated_at"),
+        }
+        for tx in transactions
+    ]
 
 
 class CreateUserIn(BaseModel):
