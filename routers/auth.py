@@ -13,7 +13,7 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
 from lib import google_oauth, sessions
-from lib.app_origin import app_origin
+from lib.app_origin import app_origin, frontend_origin
 from lib.auth_mail import send_reset, send_verification
 from lib.db import db
 from lib.email_service import now
@@ -199,7 +199,7 @@ async def config():
 async def google_start(request: Request):
     client_id, client_secret = await google_oauth.credentials()
     if not client_id or not client_secret:
-        return RedirectResponse("/login?erro=google-indisponivel", status_code=302)
+        return RedirectResponse(f"{frontend_origin()}/login?erro=google-indisponivel", status_code=302)
     tx = google_oauth.new_transaction()
     forwarded_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
     origin = f"https://{forwarded_host}" if forwarded_host else app_origin(request)
@@ -213,7 +213,8 @@ async def google_start(request: Request):
 
 @router.get("/google/callback")
 async def google_callback(request: Request, code: str = "", state: str = "", error: str = ""):
-    fail = RedirectResponse("/login?erro=google", status_code=303)
+    web_origin = frontend_origin()
+    fail = RedirectResponse(f"{web_origin}/login?erro=google", status_code=303)
     fail.delete_cookie("xs_oauth", path="/api/auth/google")
     cookie_state = request.cookies.get("xs_oauth", "")
     if error or not code or not state or not hmac.compare_digest(state, cookie_state):
@@ -246,8 +247,8 @@ async def google_callback(request: Request, code: str = "", state: str = "", err
     if send_welcome:
         await queue_welcome_email(u)
     if u.get("status") == "disabled":
-        return RedirectResponse("/login?erro=suspensa", status_code=303)
-    resp = RedirectResponse("/app", status_code=303)
+        return RedirectResponse(f"{web_origin}/login?erro=suspensa", status_code=303)
+    resp = RedirectResponse(f"{web_origin}/app", status_code=303)
     resp.delete_cookie("xs_oauth", path="/api/auth/google")
     await sessions.issue(resp, u)
     return resp
