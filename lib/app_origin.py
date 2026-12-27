@@ -5,9 +5,6 @@ from urllib.parse import urlparse
 
 from fastapi import Request
 
-_PLATFORM_SUFFIXES = (".emergentagent.com", ".emergent.host", ".emergentcf.cloud")
-
-
 def _configured() -> str:
     return (os.environ.get("APP_URL") or "").strip().rstrip("/")
 
@@ -30,7 +27,7 @@ def _allowed(origin: str) -> bool:
     if u.scheme != "https" or not u.hostname or u.path not in ("", "/") or u.username:
         return False
     conf = urlparse(_configured()).hostname
-    return u.hostname == conf or u.hostname.endswith(_PLATFORM_SUFFIXES)
+    return bool(conf and u.hostname == conf)
 
 
 def app_origin(request: Request | None = None) -> str:

@@ -35,13 +35,18 @@ def now():
 
 def sync_catalog() -> None:
     """Create missing products and prices; safe to re-run."""
-    products = {p.to_dict().get("metadata", {}).get("emergent_product_id"): p
-                for p in stripe.Product.list(active=True, limit=100).auto_paging_iter()}
+    plan_ids = {f"xesma_{plan['product']}_{plan['plan_id']}" for plan in PLANS}
+    products = {}
+    for product in stripe.Product.list(active=True, limit=100).auto_paging_iter():
+        metadata = product.to_dict().get("metadata") or {}
+        product_id = next((value for value in metadata.values() if value in plan_ids), None)
+        if product_id:
+            products[product_id] = product
     for plan in PLANS:
         pid = f"xesma_{plan['product']}_{plan['plan_id']}"
         product = products.get(pid) or stripe.Product.create(
             name=f"xesma · {plan['name']}" if plan["product"] != "link_bio" else plan["name"], tax_code=TAX_CODE,
-            metadata={"managed_by": "emergent", "emergent_product_id": pid})
+            metadata={"managed_by": "xesma", "xesma_product_id": pid})
         for p, interval, cur, cents, lk in all_prices():
             if p is not plan:
                 continue
