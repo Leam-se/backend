@@ -64,6 +64,8 @@ INDEXES: dict[str, list[IndexModel]] = {
     "payment_transactions": [IndexModel([("session_id", ASCENDING)], name="session_id", unique=True),
                              IndexModel([("stripe_subscription_id", ASCENDING)], name="stripe_sub"),
                              IndexModel([("stripe_payment_intent_id", ASCENDING)], name="pi")],
+    "transactional_emails": [IndexModel([("id", ASCENDING)], unique=True, name="id_u"),
+                             IndexModel([("status", ASCENDING), ("next_attempt_at", ASCENDING)], name="queue")],
     "waitlist": [IndexModel([("product", ASCENDING), ("email", ASCENDING)], name="product_email", unique=True)],
     "hr_vagas": [IndexModel([("id", ASCENDING)], unique=True, name="id_u"), IndexModel([("slug", ASCENDING)], unique=True, name="slug_u"), IndexModel([("account", ASCENDING)], name="acc")],
     "hr_candidates": [IndexModel([("id", ASCENDING)], unique=True, name="id_u"), IndexModel([("account", ASCENDING)], name="acc")],

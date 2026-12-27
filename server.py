@@ -15,6 +15,7 @@ from lib.db import archive_legacy_accounts, bind_client_to_running_loop, client,
 import payments  # noqa: E402
 from routers import account, admin, auth, bio, crm, docs, email_api, email_public, sign_public, hr, xsm, marketplace  # noqa: E402
 from lib.email_service import worker_loop  # noqa: E402
+from lib.transactional_mail import transactional_email_worker  # noqa: E402
 from lib.security import SecurityHeadersMiddleware  # noqa: E402
 
 
@@ -26,6 +27,7 @@ async def lifespan(app: FastAPI):
         "legacy_accounts": asyncio.create_task(archive_legacy_accounts()),
         "stripe_catalog": asyncio.create_task(payments.sync_catalog_on_startup()),
         "email_worker": asyncio.create_task(worker_loop()),
+        "transactional_email_worker": asyncio.create_task(transactional_email_worker()),
     }
     try:
         yield

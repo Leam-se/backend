@@ -134,6 +134,8 @@ async def mark_paid(s: dict) -> None:
     await grant(tx["user_id"], tx["product"], tx["plan_id"], tx["interval"], "stripe", new_sub)
     await record_event(tx["user_id"], tx["product"], "pago_stripe", tx["plan_id"], tx["interval"],
                        tx["amount_cents"], tx["currency"].upper(), event_id=f"pay_{s['id']}")
+    from lib.transactional_mail import queue_payment_confirmation
+    await queue_payment_confirmation(tx, s)
     await db.payment_transactions.update_one(
         {"session_id": s["id"], "payment_status": {"$in": OPEN}},
         {"$set": {"status": "completed", "payment_status": "paid", "stripe_customer_id": s.get("customer"),

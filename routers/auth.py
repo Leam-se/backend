@@ -19,6 +19,7 @@ from lib.db import db
 from lib.email_service import now
 from lib.passwords import check_password, hash_password, password_problem
 from lib.security import rate_limit
+from lib.transactional_mail import queue_welcome_email
 from session_auth import session_user
 
 logger = logging.getLogger(__name__)
@@ -100,6 +101,7 @@ async def verify_email(body: VerifyIn, response: Response):
     if not hmac.compare_digest(v["hash"], h(body.code.strip())):
         await db.users.update_one({"id": u["id"]}, {"$inc": {"verify.tries": 1}})
         raise HTTPException(400, "Código incorreto")
+    await queue_welcome_email(u)
     await db.users.update_one({"id": u["id"]}, {"$set": {"email_verified": True, "verified_at": now()}, "$unset": {"verify": ""}})
     u["email_verified"] = True
     await sessions.issue(response, u)
@@ -223,6 +225,7 @@ async def google_callback(request: Request, code: str = "", state: str = "", err
         return fail
     email = info.get("email", "").lower()
     u = await db.users.find_one({"google_sub": info["sub"]}) or await db.users.find_one({"email": email})
+    send_welcome = not u or not u.get("email_verified")
     if u:
         upd: dict = {"google_sub": info["sub"], "email_verified": True, "picture": info.get("picture", ""), "last_login_at": now()}
         if not u.get("email_verified"):  # an unverified password set by someone else must not survive
@@ -232,6 +235,8 @@ async def google_callback(request: Request, code: str = "", state: str = "", err
     else:
         u = await new_user(email, info.get("name") or email.split("@")[0], google_sub=info["sub"], email_verified=True,
                            picture=info.get("picture", ""), accepted_terms_at=now())
+    if send_welcome:
+        await queue_welcome_email(u)
     if u.get("status") == "disabled":
         return RedirectResponse("/login?erro=suspensa", status_code=303)
     resp = RedirectResponse("/app", status_code=303)

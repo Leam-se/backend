@@ -11,6 +11,7 @@ from routers.auth import new_user, norm
 from lib.authz import admin_emails, audit, is_admin, require_admin, user_email
 from lib.catalog import currency_for, find_plan
 from lib.db import db
+from lib.transactional_mail import queue_welcome_email
 from lib.documents import doc_hash, mask, validate_document
 from lib.email_provider import ProviderError, get_provider
 from lib.email_service import now
@@ -110,6 +111,7 @@ async def create_user(body: CreateUserIn, admin=Depends(require_admin)):
         await db.users.update_one({"id": uid}, {"$set": {"status": "disabled", "orphaned": True}})
         raise HTTPException(409, "Este documento já está vinculado a outra conta")
     await audit(admin["user_id"], "user.create", uid, {"email": prof["email"]})
+    await queue_welcome_email({"id": uid, "email": prof["email"], "name": prof["full_name"]})
     return {"user_id": uid, "email": prof["email"]}
 
 
