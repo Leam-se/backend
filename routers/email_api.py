@@ -2,9 +2,6 @@
 import asyncio
 import uuid
 import smtplib
-import ssl
-from email.message import EmailMessage
-import base64
 import os
 from datetime import datetime, timedelta, timezone
 
@@ -21,6 +18,7 @@ from lib.db import db
 from lib.email_provider import ProviderError, get_provider, provider_status
 from lib.email_service import (EVENTS, INVOICE_GRACE_DAYS, PRICE_PER_EMAIL_BRL_CENTS, enqueue_email, free_domain_id,
                                month_key, new_secret, now, safe_webhook_url, start_run)
+from lib.smtp import SmtpIn, smtp_encrypt, smtp_message, smtp_send
 from lib.security import rate_limit
 import hashlib
 
@@ -430,34 +428,6 @@ async def create_inbox(body: InboxIn, user=Depends(require_member)):
     return i
 
 
-class SmtpIn(BaseModel):
-    host: str = Field(min_length=3)
-    port: int = Field(ge=1, le=65535)
-    tls: bool = True
-    ssl: bool = False
-    username: str = ""
-    password: str = ""
-    sender: str = Field(min_length=3)
-    domain: str = ""
-
-
-def smtp_password_key():
-    secret = os.environ.get("SMTP_SETTINGS_KEY", os.environ.get("JWT_SECRET", "xesma-local-smtp-key"))
-    return hashlib.sha256(secret.encode()).digest()
-
-
-def smtp_encrypt(value: str) -> str:
-    from cryptography.fernet import Fernet
-    key = base64.urlsafe_b64encode(smtp_password_key())
-    return Fernet(key).encrypt(value.encode()).decode()
-
-
-def smtp_decrypt(value: str) -> str:
-    from cryptography.fernet import Fernet
-    key = base64.urlsafe_b64encode(smtp_password_key())
-    return Fernet(key).decrypt(value.encode()).decode()
-
-
 @smtp_router.get("/smtp")
 async def get_smtp(user=Depends(require_member)):
     row = await db.smtp_settings.find_one({"account": user["user_id"]}, {"_id": 0, "password": 0})
@@ -480,26 +450,12 @@ async def test_smtp(user=Depends(require_member)):
     row = await db.smtp_settings.find_one({"account": user["user_id"]})
     if not row:
         raise HTTPException(409, "Configure o servidor SMTP antes de testar")
-    message = EmailMessage()
-    message["From"] = row["sender"]
-    message["To"] = row["sender"]
-    message["Subject"] = "Teste SMTP Xesma"
-    message.set_content("Conexao SMTP propria configurada com sucesso.")
+    message = smtp_message(sender=row["sender"], to=[row["sender"]], subject="Teste SMTP Xesma",
+                           text="Conexao SMTP propria configurada com sucesso.", html="<p>Conexao SMTP propria configurada com sucesso.</p>")
     try:
-        context = ssl.create_default_context()
-        password = smtp_decrypt(row["password"]) if row.get("password") else ""
-        if row.get("ssl"):
-            server = smtplib.SMTP_SSL(row["host"], row["port"], context=context, timeout=15)
-        else:
-            server = smtplib.SMTP(row["host"], row["port"], timeout=15)
-            if row.get("tls"):
-                server.starttls(context=context)
-        if row.get("username"):
-            server.login(row["username"], password)
-        server.send_message(message)
-        server.quit()
-    except (smtplib.SMTPException, OSError, Exception) as exc:
-        raise HTTPException(502, f"Falha SMTP: {exc}")
+        await run_in_threadpool(smtp_send, row, message)
+    except (smtplib.SMTPException, OSError) as exc:
+        raise HTTPException(502, f"Falha SMTP: {type(exc).__name__}") from exc
     return {"ok": True, "message": "E-mail de teste aceito pelo servidor SMTP"}
 
 

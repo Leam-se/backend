@@ -1,13 +1,17 @@
-"""Transactional email sent by xesma itself through the configured Resend account."""
+"""Transactional email sent through the owner's SMTP configuration or the Resend fallback."""
 
 import logging
 import os
 import secrets
+import smtplib
 
 from fastapi import HTTPException
+from starlette.concurrency import run_in_threadpool
 
 from email_guard import _assert_safe_email
+from lib.db import db
 from lib.email_provider import ProviderError, get_provider
+from lib.smtp import SMTP_PLATFORM_ACCOUNT, smtp_message, smtp_send
 
 logger = logging.getLogger(__name__)
 EMAIL_FROM_NAME = (os.environ.get("EMAIL_FROM_NAME") or "xesma").strip()
@@ -16,8 +20,24 @@ EMAIL_FROM_NAME = (os.environ.get("EMAIL_FROM_NAME") or "xesma").strip()
 async def send_email(
     *, to: list[str], subject: str, html: str, idempotency_key: str | None = None
 ) -> str:
-    """Send one email; `html` comes from a server-side template (G4). Returns the provider id."""
+    """Send one server-rendered email and return its provider id or SMTP Message-ID."""
     _assert_safe_email(subject, html)
+    smtp = await db.smtp_settings.find_one({"account": SMTP_PLATFORM_ACCOUNT})
+    if smtp:
+        message = smtp_message(
+            sender=f"{(os.environ.get('EMAIL_FROM_NAME') or EMAIL_FROM_NAME).strip()} <{smtp['sender']}>",
+            to=to,
+            subject=subject,
+            html=html,
+        )
+        try:
+            return await run_in_threadpool(smtp_send, smtp, message)
+        except HTTPException:
+            raise
+        except (smtplib.SMTPException, OSError) as exc:
+            logger.error("Platform SMTP send failed: %s", type(exc).__name__)
+            raise HTTPException(502, "O SMTP central da Xesma não aceitou o e-mail") from exc
+
     key = os.environ.get("RESEND_API_KEY", "").strip()
     if not key:
         raise HTTPException(503, "Configure RESEND_API_KEY no ambiente do backend")

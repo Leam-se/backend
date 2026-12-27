@@ -1,30 +1,312 @@
 """Platform owner (admin): overview, users/companies, create accounts with password, suspend, grant/revoke plans."""
+import hashlib
+import html
 import os
+import secrets
+import smtplib
+from datetime import timedelta
+from typing import Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, EmailStr, Field
+from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
+from starlette.concurrency import run_in_threadpool
 
+from emailer import send_email
 from session_auth import require_user
 from lib.passwords import hash_password, password_problem
 from routers.auth import new_user, norm
-from lib.authz import admin_emails, audit, is_admin, require_admin, user_email
+from lib.authz import (ADMIN_PERMISSIONS, admin_emails, admin_access, audit, is_admin, require_admin,
+                       require_admin_permission, require_platform_owner, user_email)
+from lib.app_origin import frontend_origin
 from lib.catalog import currency_for, find_plan
 from lib.db import db
 from lib.transactional_mail import queue_welcome_email
 from lib.documents import doc_hash, mask, validate_document
 from lib.email_provider import ProviderError, get_provider
 from lib.email_service import now
+from lib.smtp import (SMTP_PLATFORM_ACCOUNT, SmtpIn, require_smtp_encryption_key, smtp_encrypt, smtp_message,
+                      smtp_send)
 from lib import google_oauth
 from routers.account import grant
 
 router = APIRouter(prefix="/admin")
 PRODUCTS = ["link_bio", "chatbot", "marketing", "assinatura_docs"]
+PERMISSION_LABELS = {
+    "overview": "Visão geral",
+    "users": "Gerenciar usuários",
+    "billing": "Faturamento",
+    "platform_settings": "Configurações da plataforma",
+}
 
 
 @router.get("/check")
 async def check(user=Depends(require_user)):
-    return {"is_admin": await is_admin(user["user_id"])}
+    access = await admin_access(user["user_id"])
+    return {
+        "is_admin": access is not None,
+        "is_owner": access is not None and access["role"] == "owner",
+        "role": access["role"] if access else None,
+        "permissions": access["permissions"] if access else [],
+    }
+
+
+@router.get("/me")
+async def admin_profile(admin=Depends(require_admin)):
+    account = await db.users.find_one({"id": admin["user_id"]}, {"_id": 0, "name": 1, "email": 1, "picture": 1,
+                                                                  "email_verified": 1, "created_at": 1})
+    profile = await db.profiles.find_one({"user_id": admin["user_id"]}, {"_id": 0, "full_name": 1, "company_name": 1})
+    return {
+        "user_id": admin["user_id"],
+        "name": (profile or {}).get("full_name") or (account or {}).get("name", ""),
+        "email": (account or {}).get("email", ""),
+        "picture": (account or {}).get("picture", ""),
+        "email_verified": bool((account or {}).get("email_verified")),
+        "company_name": (profile or {}).get("company_name", ""),
+        "role": admin["admin_role"],
+        "permissions": admin["admin_permissions"],
+        "is_owner": admin["admin_role"] == "owner",
+        "created_at": (account or {}).get("created_at"),
+    }
+
+
+class AdminProfileIn(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+
+
+@router.put("/me")
+async def update_admin_profile(body: AdminProfileIn, admin=Depends(require_admin)):
+    name = body.name.strip()
+    if len(name) < 2:
+        raise HTTPException(422, "Informe um nome de pelo menos 2 caracteres")
+    await db.users.update_one({"id": admin["user_id"]}, {"$set": {"name": name}})
+    await db.profiles.update_one({"user_id": admin["user_id"]}, {"$set": {"full_name": name}})
+    await audit(admin["user_id"], "admin.profile.update", admin["user_id"])
+    return {"ok": True, "name": name}
+
+
+class AdminAccessIn(BaseModel):
+    role: Literal["full", "limited"]
+    permissions: list[Literal["overview", "users", "billing", "platform_settings"]] = Field(
+        default_factory=lambda: ["overview", "users"], min_length=1
+    )
+
+
+class AdminInviteIn(AdminAccessIn):
+    email: EmailStr
+
+
+class AcceptAdminInvitationIn(BaseModel):
+    token: str = Field(min_length=20, max_length=200)
+
+
+@router.get("/admins")
+async def list_admins(_=Depends(require_platform_owner)):
+    records = await db.admin_accounts.find({"status": "active"}, {"_id": 0}).sort("created_at", -1).to_list(500)
+    pending = await db.admin_invites.find(
+        {"status": {"$in": ["pending", "accepting"]}, "expires_at": {"$gt": now()}},
+        {"_id": 0, "id": 1, "email": 1, "role": 1, "permissions": 1, "created_at": 1, "expires_at": 1},
+    ).sort("created_at", -1).to_list(500)
+    user_ids = [record["user_id"] for record in records]
+    users_by_id = {
+        user["id"]: user
+        for user in await db.users.find(
+            {"id": {"$in": user_ids}},
+            {"_id": 0, "id": 1, "email": 1, "name": 1},
+        ).to_list(len(user_ids))
+    } if user_ids else {}
+    profiles_by_id = {
+        profile["user_id"]: profile
+        for profile in await db.profiles.find(
+            {"user_id": {"$in": user_ids}},
+            {"_id": 0, "user_id": 1, "full_name": 1},
+        ).to_list(len(user_ids))
+    } if user_ids else {}
+    return {
+        "admins": [
+            {
+                "user_id": record["user_id"],
+                "email": users_by_id.get(record["user_id"], {}).get("email", record.get("email", "")),
+                "name": profiles_by_id.get(record["user_id"], {}).get("full_name")
+                        or users_by_id.get(record["user_id"], {}).get("name", ""),
+                "role": record["role"],
+                "permissions": record.get("permissions", []),
+                "created_at": record.get("created_at"),
+            }
+            for record in records
+        ],
+        "invitations": pending,
+        "permission_labels": PERMISSION_LABELS,
+    }
+
+
+@router.post("/admins/invitations")
+async def invite_admin(body: AdminInviteIn, admin=Depends(require_platform_owner)):
+    email = norm(str(body.email))
+    if email in admin_emails():
+        raise HTTPException(409, "Este e-mail já pertence a um dono da plataforma")
+    user = await db.users.find_one({"email": email}, {"id": 1})
+    if user and await db.admin_accounts.find_one({"user_id": user["id"], "status": "active"}):
+        raise HTTPException(409, "Este usuário já possui acesso de administrador")
+    if await db.admin_invites.find_one({
+        "email": email, "status": {"$in": ["pending", "accepting"]}, "expires_at": {"$gt": now()}
+    }):
+        raise HTTPException(409, "Já existe um convite pendente para este e-mail")
+
+    token = secrets.token_urlsafe(32)
+    invite_id = "ainv_" + secrets.token_hex(12)
+    permissions = list(ADMIN_PERMISSIONS) if body.role == "full" else sorted(set(body.permissions))
+    row = {
+        "id": invite_id,
+        "email": email,
+        "role": body.role,
+        "permissions": permissions,
+        "token_hash": hashlib.sha256(token.encode()).hexdigest(),
+        "status": "pending",
+        "created_by": admin["user_id"],
+        "created_at": now(),
+        "expires_at": now() + timedelta(days=7),
+    }
+    await db.admin_invites.insert_one(row)
+    accept_url = f"{frontend_origin()}/admin/accept?token={quote(token, safe='')}"
+    scope = "todas as áreas do painel" if body.role == "full" else ", ".join(
+        PERMISSION_LABELS[permission] for permission in permissions
+    )
+    try:
+        await send_email(
+            to=[email],
+            subject="Convite para administrar a Xesma",
+            html=(
+                "<p>Você recebeu um convite para administrar a plataforma Xesma.</p>"
+                f"<p>Nível de acesso: <strong>{html.escape(scope)}</strong>.</p>"
+                f'<p><a href="{html.escape(accept_url, quote=True)}">Aceitar convite</a></p>'
+                "<p>O convite expira em 7 dias. Entre ou crie uma conta com este mesmo e-mail para aceitar.</p>"
+            ),
+            idempotency_key=invite_id,
+        )
+    except HTTPException:
+        await db.admin_invites.delete_one({"id": invite_id})
+        raise
+    await audit(admin["user_id"], "admin.invite", email, {"role": body.role, "permissions": permissions})
+    return {"id": invite_id, "email": email, "role": body.role, "permissions": permissions, "expires_at": row["expires_at"]}
+
+
+@router.post("/admins/invitations/accept")
+async def accept_admin_invitation(body: AcceptAdminInvitationIn, user=Depends(require_user)):
+    account = await db.users.find_one({"id": user["user_id"]}, {"email": 1, "email_verified": 1})
+    if not account or not account.get("email_verified"):
+        raise HTTPException(403, "Confirme o e-mail da sua conta antes de aceitar o convite")
+    token_hash = hashlib.sha256(body.token.encode()).hexdigest()
+    email = (account.get("email") or "").strip().lower()
+    invite = await db.admin_invites.find_one_and_update({
+        "token_hash": token_hash,
+        "email": email,
+        "status": "pending",
+        "expires_at": {"$gt": now()},
+    }, {"$set": {"status": "accepting", "accepting_by": user["user_id"], "accepting_at": now()}},
+        return_document=ReturnDocument.AFTER)
+    if not invite:
+        accepted = await db.admin_invites.find_one({
+            "token_hash": token_hash,
+            "email": email,
+            "status": "accepted",
+            "accepted_by": user["user_id"],
+        })
+        if accepted:
+            await db.admin_accounts.update_one(
+                {"user_id": user["user_id"], "invite_id": accepted["id"], "status": "provisioning"},
+                {"$set": {"status": "active", "activated_at": now()}},
+            )
+            if await db.admin_accounts.find_one({"user_id": user["user_id"], "invite_id": accepted["id"], "status": "active"}):
+                return {"ok": True, "role": accepted["role"], "permissions": accepted.get("permissions", [])}
+        raise HTTPException(404, "Convite inválido, expirado ou destinado a outro e-mail")
+    if await db.admin_accounts.find_one({"user_id": user["user_id"], "status": "active"}):
+        await db.admin_invites.update_one(
+            {"id": invite["id"], "status": "accepting", "accepting_by": user["user_id"]},
+            {"$set": {"status": "pending"}, "$unset": {"accepting_by": "", "accepting_at": ""}},
+        )
+        raise HTTPException(409, "Esta conta já possui acesso de administrador")
+    await db.admin_accounts.update_one(
+        {"user_id": user["user_id"]},
+        {"$set": {
+            "user_id": user["user_id"],
+            "email": email,
+            "role": invite["role"],
+            "permissions": invite.get("permissions", []),
+            "status": "provisioning",
+            "created_by": invite["created_by"],
+            "invite_id": invite["id"],
+            "created_at": now(),
+        }},
+        upsert=True,
+    )
+    result = await db.admin_invites.update_one(
+        {"id": invite["id"], "status": "accepting", "accepting_by": user["user_id"]},
+        {"$set": {"status": "accepted", "accepted_by": user["user_id"], "accepted_at": now()},
+         "$unset": {"accepting_by": "", "accepting_at": ""}},
+    )
+    if not result.matched_count:
+        await db.admin_accounts.delete_one({"user_id": user["user_id"], "invite_id": invite["id"]})
+        raise HTTPException(409, "O convite foi cancelado antes de ser aceito")
+    activated = await db.admin_accounts.update_one(
+        {"user_id": user["user_id"], "invite_id": invite["id"], "status": "provisioning"},
+        {"$set": {"status": "active", "activated_at": now()}},
+    )
+    if not activated.matched_count:
+        raise HTTPException(409, "Não foi possível ativar o acesso. Tente aceitar o convite novamente.")
+    await audit(user["user_id"], "admin.invite.accept", invite["id"])
+    return {"ok": True, "role": invite["role"], "permissions": invite.get("permissions", [])}
+
+
+@router.put("/admins/{uid}")
+async def update_admin(uid: str, body: AdminAccessIn, admin=Depends(require_platform_owner)):
+    account = await db.users.find_one({"id": uid}, {"email": 1})
+    if not account:
+        raise HTTPException(404, "Administrador não encontrado")
+    email = (account.get("email") or "").strip().lower()
+    if email in admin_emails():
+        raise HTTPException(403, "O acesso do dono da plataforma não pode ser alterado")
+    permissions = list(ADMIN_PERMISSIONS) if body.role == "full" else sorted(set(body.permissions))
+    result = await db.admin_accounts.update_one(
+        {"user_id": uid, "status": "active"},
+        {"$set": {"email": email, "role": body.role, "permissions": permissions, "updated_at": now(),
+                  "updated_by": admin["user_id"]}},
+    )
+    if not result.matched_count:
+        raise HTTPException(404, "Administrador não encontrado")
+    await audit(admin["user_id"], "admin.update", uid, {"role": body.role, "permissions": permissions})
+    return {"ok": True, "role": body.role, "permissions": permissions}
+
+
+@router.delete("/admins/{uid}")
+async def revoke_admin(uid: str, admin=Depends(require_platform_owner)):
+    account = await db.users.find_one({"id": uid}, {"email": 1})
+    if account and (account.get("email") or "").strip().lower() in admin_emails():
+        raise HTTPException(403, "O acesso do dono da plataforma não pode ser removido")
+    result = await db.admin_accounts.update_one(
+        {"user_id": uid, "status": "active"},
+        {"$set": {"status": "revoked", "revoked_by": admin["user_id"], "revoked_at": now()}},
+    )
+    if not result.matched_count:
+        raise HTTPException(404, "Administrador não encontrado")
+    await audit(admin["user_id"], "admin.revoke", uid)
+    return {"ok": True}
+
+
+@router.delete("/admins/invitations/{invite_id}")
+async def revoke_admin_invitation(invite_id: str, admin=Depends(require_platform_owner)):
+    invite = await db.admin_invites.find_one_and_update(
+        {"id": invite_id, "status": {"$in": ["pending", "accepting"]}},
+        {"$set": {"status": "revoked", "revoked_by": admin["user_id"], "revoked_at": now()}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if not invite:
+        raise HTTPException(404, "Convite pendente não encontrado")
+    await db.admin_accounts.delete_one({"invite_id": invite_id, "status": "provisioning"})
+    await audit(admin["user_id"], "admin.invite.revoke", invite_id)
+    return {"ok": True}
 
 
 class GoogleOAuthConfigIn(BaseModel):
@@ -33,7 +315,7 @@ class GoogleOAuthConfigIn(BaseModel):
 
 
 @router.get("/google-oauth")
-async def google_oauth_status(request: Request, _=Depends(require_admin)):
+async def google_oauth_status(request: Request, _=Depends(require_admin_permission("platform_settings"))):
     settings = await db.google_oauth_config.find_one({"_id": "google"}, {"client_id": 1})
     env_client_id = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
     forwarded_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
@@ -49,12 +331,72 @@ async def google_oauth_status(request: Request, _=Depends(require_admin)):
 
 
 @router.put("/google-oauth")
-async def save_google_oauth(body: GoogleOAuthConfigIn, admin=Depends(require_admin)):
+async def save_google_oauth(body: GoogleOAuthConfigIn, admin=Depends(require_admin_permission("platform_settings"))):
     client_id = body.client_id.strip()
     client_secret = body.client_secret.strip() if body.client_secret else None
     await google_oauth.save_credentials(client_id, client_secret)
     await audit(admin["user_id"], "google_oauth.configure", "google")
     return {"ok": True, "configured": await google_oauth.configured()}
+
+
+def platform_smtp_public(row: dict | None) -> dict:
+    if not row:
+        return {"configured": False, "password_configured": False}
+    return {
+        "configured": True,
+        "password_configured": bool(row.get("password")),
+        **{key: row.get(key) for key in ("host", "port", "tls", "ssl", "username", "sender", "domain")},
+    }
+
+
+@router.get("/platform-smtp")
+async def platform_smtp_status(_=Depends(require_platform_owner)):
+    row = await db.smtp_settings.find_one({"account": SMTP_PLATFORM_ACCOUNT}, {"_id": 0})
+    return platform_smtp_public(row)
+
+
+@router.put("/platform-smtp")
+async def save_platform_smtp(body: SmtpIn, admin=Depends(require_platform_owner)):
+    previous = await db.smtp_settings.find_one({"account": SMTP_PLATFORM_ACCOUNT}, {"password": 1})
+    if body.password or (previous or {}).get("password"):
+        require_smtp_encryption_key()
+    row = {"account": SMTP_PLATFORM_ACCOUNT, **body.model_dump(exclude={"password"}), "updated_at": now()}
+    if body.password:
+        row["password"] = smtp_encrypt(body.password)
+    else:
+        row["password"] = (previous or {}).get("password", "")
+    await db.smtp_settings.update_one({"account": SMTP_PLATFORM_ACCOUNT}, {"$set": row}, upsert=True)
+    await audit(admin["user_id"], "platform_smtp.configure", SMTP_PLATFORM_ACCOUNT)
+    return platform_smtp_public(row)
+
+
+@router.post("/platform-smtp/test")
+async def test_platform_smtp(admin=Depends(require_platform_owner)):
+    row = await db.smtp_settings.find_one({"account": SMTP_PLATFORM_ACCOUNT})
+    if not row:
+        raise HTTPException(409, "Salve o SMTP central antes de enviar o teste")
+    message = smtp_message(
+        sender=row["sender"],
+        to=[row["sender"]],
+        subject="Teste SMTP central Xesma",
+        text="Conexao SMTP central da Xesma configurada com sucesso.",
+        html="<p>Conexao SMTP central da Xesma configurada com sucesso.</p>",
+    )
+    try:
+        await run_in_threadpool(smtp_send, row, message)
+    except HTTPException:
+        raise
+    except (smtplib.SMTPException, OSError) as exc:
+        raise HTTPException(502, f"Falha no SMTP central: {type(exc).__name__}") from exc
+    await audit(admin["user_id"], "platform_smtp.test", SMTP_PLATFORM_ACCOUNT)
+    return {"ok": True, "message": "E-mail de teste enviado ao remetente configurado"}
+
+
+@router.delete("/platform-smtp")
+async def delete_platform_smtp(admin=Depends(require_platform_owner)):
+    await db.smtp_settings.delete_one({"account": SMTP_PLATFORM_ACCOUNT})
+    await audit(admin["user_id"], "platform_smtp.remove", SMTP_PLATFORM_ACCOUNT)
+    return {"ok": True}
 
 
 async def active_products(uid: str) -> list[dict]:
@@ -68,9 +410,14 @@ async def active_products(uid: str) -> list[dict]:
     return out
 
 
+async def delegated_admin_ids() -> list[str]:
+    return await db.admin_accounts.distinct("user_id", {"status": "active"})
+
+
 @router.get("/overview")
-async def overview(_=Depends(require_admin)):
+async def overview(_=Depends(require_admin_permission("overview"))):
     live = {"legacy": {"$ne": True}, "email": {"$nin": list(admin_emails())}}
+    live["user_id"] = {"$nin": await delegated_admin_ids()}
     total = await db.profiles.count_documents(live)
     blocked = await db.profiles.count_documents({**live, "blocked": True})
     by_product = {p: await db.subscriptions.count_documents({"product": p, "status": "active"}) for p in PRODUCTS}
@@ -81,8 +428,9 @@ async def overview(_=Depends(require_admin)):
 
 
 @router.get("/users")
-async def users(_=Depends(require_admin), q: str = "", status: str = ""):
+async def users(_=Depends(require_admin_permission("users")), q: str = "", status: str = ""):
     f: dict = {"legacy": {"$ne": True}, "email": {"$nin": list(admin_emails())}}
+    f["user_id"] = {"$nin": await delegated_admin_ids()}
     if status == "blocked":
         f["blocked"] = True
     elif status == "active":
@@ -119,7 +467,7 @@ def billing_status(tx: dict) -> str:
 
 
 @router.get("/billing/summary")
-async def billing_summary(_=Depends(require_admin)):
+async def billing_summary(_=Depends(require_admin_permission("billing"))):
     revenue = await db.payment_transactions.aggregate([
         {"$match": {"payment_status": "paid"}},
         {"$group": {
@@ -153,7 +501,7 @@ async def billing_summary(_=Depends(require_admin)):
 @router.get("/billing/transactions")
 async def billing_transactions(
     status: str = Query(default="all", pattern="^(all|paid|pending|canceled|failed)$"),
-    _=Depends(require_admin),
+    _=Depends(require_admin_permission("billing")),
 ):
     filters = {
         "paid": {"payment_status": "paid"},
@@ -205,7 +553,7 @@ class CreateUserIn(BaseModel):
 
 
 @router.post("/users")
-async def create_user(body: CreateUserIn, admin=Depends(require_admin)):
+async def create_user(body: CreateUserIn, admin=Depends(require_admin_permission("users"))):
     normalized, err = validate_document(body.country, body.doc_type, body.doc_number)
     if err:
         raise HTTPException(400, err)
@@ -241,7 +589,9 @@ class StatusIn(BaseModel):
 
 
 @router.post("/users/{uid}/status")
-async def set_status(uid: str, body: StatusIn, admin=Depends(require_admin)):
+async def set_status(uid: str, body: StatusIn, admin=Depends(require_admin_permission("users"))):
+    if await is_admin(uid):
+        raise HTTPException(403, "Gerencie o acesso deste administrador na seção Administradores")
     if not await db.profiles.find_one({"user_id": uid}):
         raise HTTPException(404, "Usuário não encontrado")
     # Suspension also ends every open session (session_version bump).
@@ -259,7 +609,9 @@ class GrantIn(BaseModel):
 
 
 @router.post("/users/{uid}/grant")
-async def grant_plan(uid: str, body: GrantIn, admin=Depends(require_admin)):
+async def grant_plan(uid: str, body: GrantIn, admin=Depends(require_admin_permission("users"))):
+    if await is_admin(uid):
+        raise HTTPException(403, "Planos de contas administradoras não podem ser alterados por esta área")
     if not await db.profiles.find_one({"user_id": uid}):
         raise HTTPException(404, "Usuário não encontrado")
     if not find_plan(body.product, body.plan_id):
@@ -274,7 +626,9 @@ class RevokeIn(BaseModel):
 
 
 @router.post("/users/{uid}/revoke")
-async def revoke_plan(uid: str, body: RevokeIn, admin=Depends(require_admin)):
+async def revoke_plan(uid: str, body: RevokeIn, admin=Depends(require_admin_permission("users"))):
+    if await is_admin(uid):
+        raise HTTPException(403, "Planos de contas administradoras não podem ser alterados por esta área")
     sub = await db.subscriptions.find_one({"user_id": uid, "product": body.product, "status": "active"})
     if not sub:
         raise HTTPException(404, "Plano ativo não encontrado")
@@ -287,12 +641,12 @@ async def revoke_plan(uid: str, body: RevokeIn, admin=Depends(require_admin)):
 
 
 @router.get("/audit")
-async def audit_log(_=Depends(require_admin)):
+async def audit_log(_=Depends(require_admin_permission("platform_settings"))):
     return await db.audit_log.find({}, {"_id": 0}).sort("at", -1).to_list(100)
 
 
 @router.get("/email-provider")
-async def provider_status(_=Depends(require_admin)):
+async def provider_status(_=Depends(require_admin_permission("platform_settings"))):
     cfg = await db.provider_config.find_one({"_id": "resend"}) or {}
     return {"api_key": bool(os.environ.get("RESEND_API_KEY")),
             "webhook": bool(os.environ.get("RESEND_WEBHOOK_SECRET") or cfg.get("webhook_secret")),
@@ -300,7 +654,7 @@ async def provider_status(_=Depends(require_admin)):
 
 
 @router.post("/email-provider/webhook")
-async def setup_provider_webhook(request: Request, admin=Depends(require_admin)):
+async def setup_provider_webhook(request: Request, admin=Depends(require_admin_permission("platform_settings"))):
     base = os.environ.get("APP_URL") or f"https://{request.headers.get('x-forwarded-host') or request.headers.get('host')}"
     url = f"{base.rstrip('/')}/api/email-provider/webhook"
     events = ["email.sent", "email.delivered", "email.delivery_delayed", "email.bounced", "email.failed",
