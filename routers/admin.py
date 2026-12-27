@@ -15,6 +15,7 @@ from lib.transactional_mail import queue_welcome_email
 from lib.documents import doc_hash, mask, validate_document
 from lib.email_provider import ProviderError, get_provider
 from lib.email_service import now
+from lib import google_oauth
 from routers.account import grant
 
 router = APIRouter(prefix="/admin")
@@ -24,6 +25,36 @@ PRODUCTS = ["link_bio", "chatbot", "marketing", "assinatura_docs"]
 @router.get("/check")
 async def check(user=Depends(require_user)):
     return {"is_admin": await is_admin(user["user_id"])}
+
+
+class GoogleOAuthConfigIn(BaseModel):
+    client_id: str = Field(min_length=10, max_length=500)
+    client_secret: str | None = Field(default=None, min_length=10, max_length=500)
+
+
+@router.get("/google-oauth")
+async def google_oauth_status(request: Request, _=Depends(require_admin)):
+    settings = await db.google_oauth_config.find_one({"_id": "google"}, {"client_id": 1})
+    env_client_id = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+    forwarded_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
+    callback = (os.environ.get("GOOGLE_REDIRECT_URI") or "").strip()
+    if not callback and forwarded_host:
+        callback = f"https://{forwarded_host}/api/auth/google/callback"
+    return {
+        "configured": await google_oauth.configured(),
+        "client_id": (settings or {}).get("client_id") or env_client_id,
+        "source": "database" if settings else ("environment" if env_client_id else None),
+        "redirect_uri": callback,
+    }
+
+
+@router.put("/google-oauth")
+async def save_google_oauth(body: GoogleOAuthConfigIn, admin=Depends(require_admin)):
+    client_id = body.client_id.strip()
+    client_secret = body.client_secret.strip() if body.client_secret else None
+    await google_oauth.save_credentials(client_id, client_secret)
+    await audit(admin["user_id"], "google_oauth.configure", "google")
+    return {"ok": True, "configured": await google_oauth.configured()}
 
 
 async def active_products(uid: str) -> list[dict]:

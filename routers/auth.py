@@ -190,20 +190,23 @@ async def logout(response: Response):
 
 @router.get("/config")
 async def config():
-    return {"google": google_oauth.configured()}
+    return {"google": await google_oauth.configured()}
 
 
 # ---------- Google ----------
 
 @router.get("/google/start", dependencies=[Depends(rate_limit(20, 300))])
 async def google_start(request: Request):
-    if not google_oauth.configured():
+    client_id, client_secret = await google_oauth.credentials()
+    if not client_id or not client_secret:
         return RedirectResponse("/login?erro=google-indisponivel", status_code=302)
     tx = google_oauth.new_transaction()
-    redirect = google_oauth.redirect_uri(app_origin(request))
+    forwarded_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
+    origin = f"https://{forwarded_host}" if forwarded_host else app_origin(request)
+    redirect = google_oauth.redirect_uri(origin)
     await db.oauth_tx.insert_one({"_id": h(tx["state"]), "nonce": tx["nonce"], "verifier": tx["verifier"],
                                   "redirect": redirect, "exp": now() + timedelta(minutes=10)})
-    resp = RedirectResponse(google_oauth.authorize_url(tx, redirect), status_code=302)
+    resp = RedirectResponse(google_oauth.authorize_url(tx, redirect, client_id), status_code=302)
     resp.set_cookie("xs_oauth", tx["state"], max_age=600, path="/api/auth/google", httponly=True, secure=True, samesite="lax")
     return resp
 
@@ -219,7 +222,12 @@ async def google_callback(request: Request, code: str = "", state: str = "", err
     if not tx or tx["exp"].replace(tzinfo=None) < now().replace(tzinfo=None):
         return fail
     try:
-        info = await google_oauth.exchange(code, tx["verifier"], tx["redirect"], tx["nonce"])
+        client_id, client_secret = await google_oauth.credentials()
+        if not client_id or not client_secret:
+            return fail
+        info = await google_oauth.exchange(
+            code, tx["verifier"], tx["redirect"], tx["nonce"], client_id, client_secret
+        )
     except Exception as e:
         logger.warning("google sign-in failed: %s", type(e).__name__ + ": " + str(e)[:120])
         return fail
