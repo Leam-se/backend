@@ -13,7 +13,7 @@ load_dotenv(ROOT_DIR / '.env')
 
 from lib.db import archive_legacy_accounts, bind_client_to_running_loop, client, ensure_indexes  # noqa: E402
 import payments  # noqa: E402
-from routers import account, admin, auth, bio, crm, docs, email_api, email_public, sign_public, hr, xsm, marketplace  # noqa: E402
+from routers import account, admin, auth, bio, crm, docs, email_api, email_public, sign_public, hr, xsm, marketplace, marketing_social  # noqa: E402
 from lib.email_service import worker_loop  # noqa: E402
 from lib.transactional_mail import transactional_email_worker  # noqa: E402
 from lib.security import SecurityHeadersMiddleware  # noqa: E402
@@ -63,7 +63,7 @@ async def root():
 
 api_router.include_router(account.router)
 api_router.include_router(payments.router)
-for r in (auth, admin, bio, crm, docs, email_api, email_api.smtp_router, email_public, sign_public, hr, hr.public_router, xsm, marketplace):
+for r in (auth, admin, bio, crm, docs, email_api, email_api.smtp_router, email_public, sign_public, hr, hr.public_router, xsm, marketplace, marketing_social):
     api_router.include_router(r if hasattr(r, "routes") else r.router)
 
 app.include_router(api_router)

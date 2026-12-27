@@ -29,7 +29,7 @@ from lib.email_provider import ProviderError, get_email_api_provider
 from lib.email_service import now, prepare_postal_domain
 from lib.smtp import (SMTP_PLATFORM_ACCOUNT, SmtpIn, require_smtp_encryption_key, smtp_encrypt, smtp_message,
                       smtp_send)
-from lib import google_oauth
+from lib import google_oauth, instagram_oauth
 from routers.account import grant
 
 router = APIRouter(prefix="/admin")
@@ -335,18 +335,75 @@ class GoogleOAuthConfigIn(BaseModel):
     client_secret: str | None = Field(default=None, min_length=10, max_length=500)
 
 
+class InstagramOAuthConfigIn(BaseModel):
+    app_id: str = Field(min_length=1, max_length=100)
+    config_id: str = Field(min_length=1, max_length=100)
+    app_secret: str | None = Field(default=None, min_length=10, max_length=500)
+
+
+@router.get("/instagram-oauth")
+async def instagram_oauth_status(
+    _=Depends(require_admin_permission("platform_settings")),
+):
+    settings = await db.instagram_oauth_config.find_one(
+        {"_id": "instagram"}, {"app_id": 1, "config_id": 1}
+    )
+    env_app_id = os.environ.get("INSTAGRAM_APP_ID", "").strip()
+    env_config_id = os.environ.get("INSTAGRAM_CONFIG_ID", "").strip()
+    return {
+        "configured": await instagram_oauth.configured(),
+        "app_id": (settings or {}).get("app_id") or env_app_id,
+        "config_id": (settings or {}).get("config_id") or env_config_id,
+        "source": (
+            "database" if settings else ("environment" if env_app_id else None)
+        ),
+        "redirect_uri": instagram_oauth.redirect_uri(),
+    }
+
+
+@router.put("/instagram-oauth")
+async def save_instagram_oauth(
+    body: InstagramOAuthConfigIn,
+    admin=Depends(require_admin_permission("platform_settings")),
+):
+    app_id = body.app_id.strip()
+    config_id = body.config_id.strip()
+    if not app_id.isdigit() or not config_id.isdigit():
+        raise HTTPException(
+            422, "O App ID e o ID da configuração devem conter apenas números"
+        )
+    app_secret = body.app_secret.strip() if body.app_secret else None
+    await instagram_oauth.save_credentials(app_id, config_id, app_secret)
+    await audit(admin["user_id"], "instagram_oauth.configure", "instagram")
+    return {"ok": True, "configured": await instagram_oauth.configured()}
+
+
 @router.get("/google-oauth")
-async def google_oauth_status(request: Request, _=Depends(require_admin_permission("platform_settings"))):
-    settings = await db.google_oauth_config.find_one({"_id": "google"}, {"client_id": 1})
+async def google_oauth_status(
+    request: Request, _=Depends(require_admin_permission("platform_settings"))
+):
+    settings = await db.google_oauth_config.find_one(
+        {"_id": "google"}, {"client_id": 1}
+    )
     env_client_id = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
-    forwarded_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
+    forwarded_host = (
+        (
+            request.headers.get("x-forwarded-host")
+            or request.headers.get("host")
+            or ""
+        )
+        .split(",")[0]
+        .strip()
+    )
     callback = (os.environ.get("GOOGLE_REDIRECT_URI") or "").strip()
     if not callback and forwarded_host:
         callback = f"https://{forwarded_host}/api/auth/google/callback"
     return {
         "configured": await google_oauth.configured(),
         "client_id": (settings or {}).get("client_id") or env_client_id,
-        "source": "database" if settings else ("environment" if env_client_id else None),
+        "source": (
+            "database" if settings else ("environment" if env_client_id else None)
+        ),
         "redirect_uri": callback,
     }
 

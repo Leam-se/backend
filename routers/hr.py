@@ -1,8 +1,9 @@
+from calendar import monthrange
 import uuid
 from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from lib.db import db
 from lib.authz import require_member
@@ -226,10 +227,11 @@ async def ponto_list(user=Depends(require_full_rh)):
 
 
 class VacationIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     employee_id: str
     start: str
     end: str
-    status: str = "Pendente"
 
 
 @router.post("/vacations")
@@ -248,6 +250,7 @@ async def vacation_create(body: VacationIn, user=Depends(require_full_rh)):
     if used + days > 30:
         raise HTTPException(409, "Saldo insuficiente de férias")
     item = {"id": "vac_" + uuid.uuid4().hex[:12], "account": user["user_id"], **body.model_dump(),
+            "status": "Pendente",
             "days": days, "created_at": now()}
     await db.hr_vacations.insert_one(item)
     item.pop("_id", None)
@@ -273,7 +276,7 @@ async def vacation_status(item_id: str, body: VacationStatus, user=Depends(requi
 
 
 class PayrollIn(BaseModel):
-    period: str
+    period: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
     discounts: float = 0
     benefits: float = 0
 
@@ -283,10 +286,17 @@ async def payroll_run(body: PayrollIn, user=Depends(require_full_rh)):
     existing = await db.hr_payroll.find_one({"account": user["user_id"], "period": body.period})
     if existing:
         raise HTTPException(409, "Folha já calculada para este período")
+    try:
+        period_start = date.fromisoformat(f"{body.period}-01")
+    except ValueError as exc:
+        raise HTTPException(422, "Período inválido; use AAAA-MM") from exc
+    period_end = period_start.replace(day=monthrange(period_start.year, period_start.month)[1])
     employees = await db.hr_employees.find({"account": user["user_id"], "status": {"$ne": "Desligado"}}, {"_id": 0}).to_list(500)
     lines = []
     for employee in employees:
-        overtime = sum(r.get("overtime_minutes", 0) for r in await db.hr_ponto.find({"account": user["user_id"], "employee_id": employee["id"]}).to_list(1000))
+        ponto_query = {"account": user["user_id"], "employee_id": employee["id"],
+                       "day": {"$gte": period_start.isoformat(), "$lte": period_end.isoformat()}}
+        overtime = sum(r.get("overtime_minutes", 0) for r in await db.hr_ponto.find(ponto_query).to_list(1000))
         overtime_pay = round((employee["salario"] / 160) * (overtime / 60) * 1.5, 2)
         net = round(employee["salario"] + body.benefits + overtime_pay - body.discounts, 2)
         lines.append({"employee_id": employee["id"], "employee_name": employee["name"], "base": employee["salario"],

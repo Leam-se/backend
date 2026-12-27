@@ -200,6 +200,10 @@ async def stripe_webhook(request: Request):
         raise HTTPException(400, "Invalid event")
     event = event.to_dict()
     obj, t = event["data"]["object"], event["type"]
+    if (obj.get("metadata") or {}).get("kind") == "xsm_payment":
+        from routers.xsm import handle_stripe_checkout_event
+        await handle_stripe_checkout_event(t, obj)
+        return {"received": True}
     if (obj.get("metadata") or {}).get("kind") == "email_invoice":
         if t in ("checkout.session.completed", "checkout.session.async_payment_succeeded") and obj.get("payment_status") in PAID:
             await db.email_invoices.update_one({"id": obj["metadata"]["invoice_id"], "session_id": obj["id"]},
@@ -223,4 +227,6 @@ async def stripe_webhook(request: Request):
         await db.payment_transactions.update_one(
             {"stripe_payment_intent_id": obj.get("payment_intent")},
             {"$set": {"status": state, "payment_status": state, "updated_at": now()}})
+        from routers.xsm import handle_stripe_refund_event
+        await handle_stripe_refund_event(obj)
     return {"received": True}
