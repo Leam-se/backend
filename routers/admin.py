@@ -76,6 +76,27 @@ class AdminProfileIn(BaseModel):
     name: str = Field(min_length=2, max_length=120)
 
 
+class TestModeIn(BaseModel):
+    enabled: bool
+
+
+@router.get("/test-mode")
+async def test_mode_status(_=Depends(require_platform_owner)):
+    settings = await db.platform_settings.find_one({"_id": "global"}, {"test_mode_enabled": 1})
+    return {"enabled": settings.get("test_mode_enabled", True) if settings else True}
+
+
+@router.put("/test-mode")
+async def update_test_mode(body: TestModeIn, admin=Depends(require_platform_owner)):
+    await db.platform_settings.update_one(
+        {"_id": "global"},
+        {"$set": {"test_mode_enabled": body.enabled, "updated_at": now(), "updated_by": admin["user_id"]}},
+        upsert=True,
+    )
+    await audit(admin["user_id"], "platform.test_mode.update", "global", {"enabled": body.enabled})
+    return {"enabled": body.enabled}
+
+
 @router.put("/me")
 async def update_admin_profile(body: AdminProfileIn, admin=Depends(require_admin)):
     name = body.name.strip()

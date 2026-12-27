@@ -8,6 +8,7 @@ from session_auth import require_user
 from lib.catalog import currency_for, find_plan
 from lib.security import rate_limit
 from lib.db import db
+from lib.platform_settings import test_mode_enabled
 from lib.documents import doc_hash, mask, validate_document
 from models.account import (ActivateIn, CancelIn, GeoOut, OkOut, OnboardRequest, Profile, ProfileUpdate, Subscription,
                             SubscriptionEvent, SubscriptionsOut, WaitlistIn)
@@ -121,6 +122,11 @@ async def list_subscriptions(user=Depends(require_user)):
     return SubscriptionsOut(items=items, history=history)
 
 
+@router.get("/subscriptions/test-mode")
+async def subscription_test_mode(user=Depends(require_user)):
+    return {"enabled": await test_mode_enabled()}
+
+
 @router.get("/products")
 async def products(user=Depends(require_user)):
     return [
@@ -133,6 +139,8 @@ async def products(user=Depends(require_user)):
 
 @router.post("/subscriptions/activate", response_model=OkOut)
 async def activate_test(body: ActivateIn, user=Depends(require_user)):
+    if not await test_mode_enabled():
+        raise HTTPException(403, "A ativação em modo de teste está desativada pelo administrador")
     plan = find_plan(body.product, body.plan_id)
     if not plan or body.interval not in [i for i, _ in plan["prices"]]:
         raise HTTPException(400, "Plano inválido")

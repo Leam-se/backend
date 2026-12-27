@@ -2,7 +2,8 @@
 import base64
 import hashlib
 import html
-from datetime import datetime
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import fitz  # PyMuPDF
 
@@ -51,6 +52,14 @@ def _png(data_url: str) -> bytes:
     return base64.b64decode(data_url.split(",", 1)[1] if "," in data_url else data_url)
 
 
+def display_datetime(value: datetime, seconds: bool = False) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    local = value.astimezone(ZoneInfo("America/Sao_Paulo"))
+    fmt = "%d/%m/%Y %H:%M:%S" if seconds else "%d/%m/%Y %H:%M"
+    return local.strftime(fmt)
+
+
 def stamp(base_pdf: bytes, signers: list[dict]) -> bytes:
     """Embed every signed signer's image at its placement (fractions of the page) into the PDF."""
     doc = fitz.open("pdf", base_pdf)
@@ -64,7 +73,7 @@ def stamp(base_pdf: bytes, signers: list[dict]) -> bytes:
                          r.x0 + (pl["x"] + pl["w"]) * r.width, r.y0 + (pl["y"] + pl["h"]) * r.height)
         target = rect * page.derotation_matrix
         page.insert_image(target, stream=_png(sig), keep_proportion=True, overlay=True)
-        when = s["signed_at"].strftime("%d/%m/%Y %H:%M UTC") if isinstance(s.get("signed_at"), datetime) else ""
+        when = display_datetime(s["signed_at"]) if isinstance(s.get("signed_at"), datetime) else ""
         caption = fitz.Point(rect.x0, min(rect.y1 + 8, r.y1 - 2)) * page.derotation_matrix
         page.insert_text(caption, f"{s['name']} · {when}", fontsize=6.5, color=(0.25, 0.25, 0.25))
     return doc.tobytes(deflate=True)
@@ -76,10 +85,10 @@ def audit_page(pdf: bytes, meta: dict) -> bytes:
     lines = ["CERTIFICADO DE ASSINATURA ELETRÔNICA — xesma", "",
              f"Documento: {meta['title']}", f"Protocolo: {meta['protocol']}",
              f"SHA-256 do conteúdo original: {meta['base_hash']}",
-             f"Concluído em: {meta['completed_at'].strftime('%d/%m/%Y %H:%M:%S UTC')}", "", "Signatários:"]
+             f"Concluído em: {display_datetime(meta['completed_at'], seconds=True)}", "", "Signatários:"]
     for s in meta["signers"]:
         lines.append(f"• {s['name']} <{s['email']}> doc {s.get('doc_masked') or '-'} — "
-                     f"{s['signed_at'].strftime('%d/%m/%Y %H:%M:%S UTC')} — IP {s.get('ip') or '-'}")
+                     f"{display_datetime(s['signed_at'], seconds=True)} — IP {s.get('ip') or '-'}")
     lines += ["", "Assinatura eletrônica simples (Lei 14.063/2020, art. 4º, I). Para validar a integridade,",
               "compare o SHA-256 deste arquivo com o registrado na plataforma."]
     if meta.get("verify_url"):
