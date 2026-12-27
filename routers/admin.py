@@ -6,7 +6,7 @@ import secrets
 import smtplib
 from datetime import timedelta
 from typing import Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, EmailStr, Field
@@ -25,8 +25,8 @@ from lib.catalog import currency_for, find_plan
 from lib.db import db
 from lib.transactional_mail import queue_welcome_email
 from lib.documents import doc_hash, mask, validate_document
-from lib.email_provider import ProviderError, get_provider
-from lib.email_service import now
+from lib.email_provider import ProviderError, get_email_api_provider
+from lib.email_service import now, prepare_postal_domain
 from lib.smtp import (SMTP_PLATFORM_ACCOUNT, SmtpIn, require_smtp_encryption_key, smtp_encrypt, smtp_message,
                       smtp_send)
 from lib import google_oauth
@@ -645,25 +645,149 @@ async def audit_log(_=Depends(require_admin_permission("platform_settings"))):
     return await db.audit_log.find({}, {"_id": 0}).sort("at", -1).to_list(100)
 
 
+class PostalConfigIn(BaseModel):
+    base_url: str = Field(min_length=8, max_length=300)
+    api_key: str = Field(default="", max_length=512)
+    test_from: EmailStr
+
+
+class PostalDnsRecordIn(BaseModel):
+    record: str = Field(min_length=1, max_length=80)
+    type: Literal["TXT", "CNAME", "MX", "A", "AAAA"]
+    name: str = Field(min_length=1, max_length=253)
+    value: str = Field(min_length=1, max_length=2048)
+    priority: int | None = Field(default=None, ge=0, le=65535)
+
+
+class PostalDnsRecordsIn(BaseModel):
+    records: list[PostalDnsRecordIn] = Field(min_length=1, max_length=20)
+
+
+def postal_config_public(config: dict | None) -> dict:
+    return {
+        "configured": bool(config and config.get("base_url") and config.get("api_key")),
+        "base_url": (config or {}).get("base_url", ""),
+        "test_from": (config or {}).get("test_from", ""),
+        "tested_at": (config or {}).get("last_test_at"),
+        "webhook_configured": bool((config or {}).get("webhook_token_hash")),
+    }
+
+
 @router.get("/email-provider")
-async def provider_status(_=Depends(require_admin_permission("platform_settings"))):
-    cfg = await db.provider_config.find_one({"_id": "resend"}) or {}
-    return {"api_key": bool(os.environ.get("RESEND_API_KEY")),
-            "webhook": bool(os.environ.get("RESEND_WEBHOOK_SECRET") or cfg.get("webhook_secret")),
-            "webhook_url": cfg.get("url")}
+async def postal_config(_=Depends(require_platform_owner)):
+    return postal_config_public(await db.provider_config.find_one({"_id": "postal"}))
+
+
+@router.put("/email-provider")
+async def save_postal_config(body: PostalConfigIn, admin=Depends(require_platform_owner)):
+    base_url = body.base_url.strip().rstrip("/")
+    parsed = urlparse(base_url)
+    local_http = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+    if (parsed.scheme != "https" and not (parsed.scheme == "http" and local_http)) or not parsed.hostname:
+        raise HTTPException(422, "Use a URL HTTPS para o Postal (HTTP só é permitido em localhost)")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+        raise HTTPException(422, "Informe apenas a URL base do servidor Postal, sem credenciais, caminho ou parâmetros")
+
+    previous = await db.provider_config.find_one({"_id": "postal"}) or {}
+    submitted_key = body.api_key.strip()
+    if submitted_key:
+        require_smtp_encryption_key()
+        encrypted_key = smtp_encrypt(submitted_key)
+    else:
+        encrypted_key = previous.get("api_key")
+    if not encrypted_key:
+        raise HTTPException(422, "Informe a chave de API do servidor Postal")
+
+    update = {
+        "base_url": base_url,
+        "api_key": encrypted_key,
+        "test_from": str(body.test_from),
+        "updated_at": now(),
+    }
+    await db.provider_config.update_one(
+        {"_id": "postal"},
+        {"$set": update, "$unset": {"last_test_at": ""}},
+        upsert=True,
+    )
+    await audit(admin["user_id"], "email_provider.postal.configure", "postal", {"base_url": base_url})
+    return postal_config_public({**previous, **update})
+
+
+@router.post("/email-provider/test")
+async def test_postal_config(admin=Depends(require_platform_owner)):
+    config = await db.provider_config.find_one({"_id": "postal"})
+    if not config or not config.get("test_from"):
+        raise HTTPException(409, "Salve a URL, a chave e o remetente de teste do Postal primeiro")
+    recipient = await user_email(admin["user_id"])
+    if not recipient:
+        raise HTTPException(409, "Não foi possível localizar o e-mail do administrador")
+    try:
+        message_id = await (await get_email_api_provider()).send({
+            "from": config["test_from"],
+            "to": [recipient],
+            "subject": "Teste de envio Postal da Xesma",
+            "text": "O servidor Postal da Xesma aceitou o envio de teste.",
+            "tags": [],
+        }, "admin-test-" + secrets.token_hex(16))
+    except ProviderError as exc:
+        raise HTTPException(502, exc.message) from exc
+
+    await db.provider_config.update_one({"_id": "postal"}, {"$set": {"last_test_at": now()}})
+    await audit(admin["user_id"], "email_provider.postal.test", "postal", {"message_id": message_id})
+    return {"ok": True, "message": f"Postal aceitou o teste; mensagem {message_id}"}
 
 
 @router.post("/email-provider/webhook")
-async def setup_provider_webhook(request: Request, admin=Depends(require_admin_permission("platform_settings"))):
-    base = os.environ.get("APP_URL") or f"https://{request.headers.get('x-forwarded-host') or request.headers.get('host')}"
-    url = f"{base.rstrip('/')}/api/email-provider/webhook"
-    events = ["email.sent", "email.delivered", "email.delivery_delayed", "email.bounced", "email.failed",
-              "email.opened", "email.clicked", "email.complained", "email.suppressed", "domain.updated"]
-    try:
-        wid, secret = await get_provider().create_webhook(url, events)
-    except ProviderError as e:
-        raise HTTPException(502, f"Provedor recusou: {e.message}")
-    await db.provider_config.update_one({"_id": "resend"}, {"$set": {"webhook_id": wid, "webhook_secret": secret,
-                                                                    "url": url, "at": now()}}, upsert=True)
-    await audit(admin["user_id"], "email_provider.webhook", wid, {"url": url})
-    return {"ok": True, "url": url}
+async def setup_postal_webhook(request: Request, admin=Depends(require_platform_owner)):
+    if not await db.provider_config.find_one({"_id": "postal", "api_key": {"$exists": True}}):
+        raise HTTPException(409, "Configure o servidor Postal antes de gerar o webhook")
+    token = secrets.token_urlsafe(32)
+    webhook_url = f"{str(request.base_url).rstrip('/')}/api/email-provider/webhook/{quote(token, safe='')}"
+    await db.provider_config.update_one(
+        {"_id": "postal"},
+        {"$set": {"webhook_token_hash": hashlib.sha256(token.encode()).hexdigest(),
+                  "webhook_created_at": now()}},
+    )
+    await audit(admin["user_id"], "email_provider.postal.webhook", "postal")
+    return {"url": webhook_url}
+
+
+@router.delete("/email-provider")
+async def remove_postal_config(admin=Depends(require_platform_owner)):
+    await db.provider_config.delete_one({"_id": "postal"})
+    await audit(admin["user_id"], "email_provider.postal.remove", "postal")
+    return {"ok": True}
+
+
+@router.get("/email-domains")
+async def postal_domains(admin=Depends(require_platform_owner)):
+    domains = await db.email_domains.find({}, {"_id": 0}).sort("created_at", -1).to_list(200)
+    domains = [await prepare_postal_domain(domain) for domain in domains]
+    account_ids = list({domain["account"] for domain in domains})
+    users = await db.users.find({"id": {"$in": account_ids}}, {"_id": 0, "id": 1, "email": 1}).to_list(len(account_ids)) if account_ids else []
+    email_by_account = {user["id"]: user.get("email", "") for user in users}
+    return [{**domain, "user_email": email_by_account.get(domain["account"], "")} for domain in domains]
+
+
+@router.put("/email-domains/{did}/dns")
+async def configure_postal_domain_dns(did: str, body: PostalDnsRecordsIn, admin=Depends(require_platform_owner)):
+    domain = await db.email_domains.find_one({"id": did, "provider": "postal"}, {"_id": 0})
+    if not domain:
+        raise HTTPException(404, "Domínio Postal não encontrado")
+    records = []
+    for record in body.records:
+        name = record.name.strip().rstrip(".").lower()
+        domain_name = domain["name"].lower()
+        if name not in ("@", domain_name) and not name.endswith("." + domain_name):
+            name = f"{name}.{domain_name}"
+        if any(character.isspace() for character in record.value):
+            value = " ".join(record.value.split())
+        else:
+            value = record.value.strip()
+        records.append({**record.model_dump(), "name": name, "value": value, "status": "pending"})
+    await db.email_domains.update_one(
+        {"id": did},
+        {"$set": {"records": records, "status": "pending_dns", "verified_at": None, "records_updated_at": now()}},
+    )
+    await audit(admin["user_id"], "email_provider.postal.domain_dns", did, {"records": len(records)})
+    return {"ok": True, "records": records}

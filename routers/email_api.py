@@ -1,5 +1,4 @@
 """Email API dashboard (signed-in owner): domains, keys, send, logs, metrics, webhooks, automations, inboxes, billing."""
-import asyncio
 import uuid
 import smtplib
 import os
@@ -15,9 +14,9 @@ from starlette.concurrency import run_in_threadpool
 from lib.authz import require_member
 from lib.catalog import RATES
 from lib.db import db
-from lib.email_provider import ProviderError, get_provider, provider_status
+from lib.email_provider import provider_status
 from lib.email_service import (EVENTS, INVOICE_GRACE_DAYS, PRICE_PER_EMAIL_BRL_CENTS, enqueue_email, free_domain_id,
-                               month_key, new_secret, now, safe_webhook_url, start_run)
+                               month_key, new_secret, now, prepare_postal_domain, safe_webhook_url, start_run)
 from lib.smtp import SmtpIn, smtp_encrypt, smtp_message, smtp_send
 from lib.security import rate_limit
 import hashlib
@@ -25,16 +24,6 @@ import hashlib
 router = APIRouter(prefix="/email")
 smtp_router = APIRouter(prefix="/email-api")
 NO_ID = {"_id": 0}
-
-
-def provider_http(e: ProviderError) -> HTTPException:
-    if e.status in (401, 403) or "api key" in e.message.lower():
-        return HTTPException(502, "A chave do provedor de envio é inválida ou sem permissão")
-    if e.status == 429:
-        return HTTPException(429, "Provedor ocupado, tente em instantes")
-    if e.status in (409, 422) or "already" in e.message.lower():
-        return HTTPException(409, f"Provedor recusou: {e.message}")
-    return HTTPException(502, "Provedor de envio indisponível, tente novamente")
 
 
 async def own(coll: str, account: str, oid: str) -> dict:
@@ -80,6 +69,7 @@ async def list_domains(user=Depends(require_member)):
     usage = {u["domain_id"]: u async for u in db.email_usage.find({"account": acc, "month": month_key()}, NO_ID)}
     out = []
     async for d in db.email_domains.find({"account": acc}, NO_ID).sort("created_at", 1):
+        d = await prepare_postal_domain(d)
         u = usage.get(d["id"], {})
         out.append({**d, "free": d["id"] == free, "month_emails": u.get("emails", 0),
                     "month_cost_brl_cents": u.get("cost_brl_cents", 0)})
@@ -89,20 +79,25 @@ async def list_domains(user=Depends(require_member)):
 @router.post("/domains", dependencies=[Depends(rate_limit(10, 60))])
 async def add_domain(body: DomainIn, user=Depends(require_member)):
     acc = user["user_id"]
-    if await db.email_domains.count_documents({"account": acc}) >= 20:
+    existing = await db.email_domains.find_one({"name": body.name})
+    if existing:
+        if existing["account"] != acc:
+            raise HTTPException(409, "Este domínio já está cadastrado em outra conta")
+        if existing.get("provider") == "postal":
+            raise HTTPException(409, "Este domínio já está cadastrado na sua conta")
+    elif await db.email_domains.count_documents({"account": acc}) >= 20:
         raise HTTPException(403, "Máximo de 20 domínios por conta")
-    if await db.email_domains.find_one({"name": body.name}):
-        raise HTTPException(409, "Este domínio já está cadastrado na xesma")
+    if not await db.provider_config.find_one({"_id": "postal", "api_key": {"$exists": True}}):
+        raise HTTPException(503, "O administrador ainda não configurou o servidor Postal")
+    d = {"id": existing["id"] if existing else "dom_" + uuid.uuid4().hex[:16], "account": acc, "name": body.name, "provider": "postal",
+         "provider_id": None, "status": "pending_setup", "records": [], "region": None,
+         "open_tracking": False, "click_tracking": False, "dmarc": None,
+         "created_at": existing["created_at"] if existing else now(), "verified_at": None}
     try:
-        res = await get_provider().create_domain(body.name)
-    except ProviderError as e:
-        raise provider_http(e)
-    d = {"id": "dom_" + uuid.uuid4().hex[:16], "account": acc, "name": body.name, "provider": get_provider().name,
-         "provider_id": res["id"], "status": res.get("status", "not_started"), "records": res.get("records", []),
-         "region": res.get("region"), "open_tracking": False, "click_tracking": False, "dmarc": None,
-         "created_at": now(), "verified_at": None}
-    try:
-        await db.email_domains.insert_one(d)
+        if existing:
+            await db.email_domains.update_one({"id": existing["id"], "account": acc}, {"$set": d})
+        else:
+            await db.email_domains.insert_one(d)
     except DuplicateKeyError:
         raise HTTPException(409, "Este domínio já está cadastrado na xesma")
     d.pop("_id", None)
@@ -112,40 +107,74 @@ async def add_domain(body: DomainIn, user=Depends(require_member)):
 @router.post("/domains/{did}/verify", dependencies=[Depends(rate_limit(20, 60))])
 async def verify_domain(did: str, user=Depends(require_member)):
     d = await own("email_domains", user["user_id"], did)
-    p = get_provider()
-    try:
-        await p.verify_domain(d["provider_id"])
-        await asyncio.sleep(1.5)
-        res = await p.get_domain(d["provider_id"])
-    except ProviderError as e:
-        raise provider_http(e)
-    upd = {"status": res.get("status", d["status"]), "records": res.get("records", d["records"]),
+    if not d.get("records"):
+        raise HTTPException(409, "Aguardando o administrador cadastrar este domínio no Postal e informar os registros DNS")
+    records = []
+    for record in d["records"]:
+        name = dns_record_name(record["name"], d["name"])
+        values = await dns_record_values(name, record["type"])
+        expected = record["value"]
+        if record["type"] == "MX" and record.get("priority") is not None:
+            expected = f"{record['priority']} {expected}"
+        verified = normalize_dns_value(expected, record["type"]) in {
+            normalize_dns_value(value, record["type"]) for value in values
+        }
+        records.append({**record, "status": "verified" if verified else "pending"})
+    is_verified = all(record["status"] == "verified" for record in records)
+    upd = {"status": "verified" if is_verified else "pending_dns", "records": records,
            "dmarc": await dmarc_record(d["name"]), "checked_at": now()}
-    if upd["status"] == "verified" and not d.get("verified_at"):
+    if is_verified and not d.get("verified_at"):
         upd["verified_at"] = now()
     await db.email_domains.update_one({"id": did}, {"$set": upd})
     return {**d, **upd}
 
 
+def dns_record_name(name: str, domain: str) -> str:
+    name = name.strip().rstrip(".").lower()
+    domain = domain.lower()
+    if name in ("", "@"):
+        return domain
+    if name == domain or name.endswith("." + domain):
+        return name
+    return f"{name}.{domain}"
+
+
+def normalize_dns_value(value: str, record_type: str) -> str:
+    normalized = value.strip().lower().rstrip(".")
+    if record_type == "TXT":
+        normalized = normalized.replace('" "', "").replace('"', "")
+    return " ".join(normalized.split())
+
+
+async def dns_record_values(name: str, record_type: str) -> list[str]:
+    try:
+        async with httpx.AsyncClient(timeout=6) as client:
+            response = await client.get(
+                "https://cloudflare-dns.com/dns-query",
+                params={"name": name, "type": record_type},
+                headers={"accept": "application/dns-json"},
+            )
+        response.raise_for_status()
+        answer_payload = response.json()
+        if not isinstance(answer_payload, dict):
+            raise ValueError("Invalid DNS response")
+        answers = answer_payload.get("Answer", [])
+        if not isinstance(answers, list):
+            raise ValueError("Invalid DNS response")
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(502, "Não foi possível consultar o DNS agora; tente novamente") from exc
+    return [answer["data"].strip() for answer in answers if isinstance(answer, dict) and answer.get("data")]
+
+
 @router.patch("/domains/{did}")
 async def tracking(did: str, body: TrackingIn, user=Depends(require_member)):
-    d = await own("email_domains", user["user_id"], did)
-    try:
-        await get_provider().set_tracking(d["provider_id"], body.open_tracking, body.click_tracking)
-    except ProviderError as e:
-        raise provider_http(e)
-    await db.email_domains.update_one({"id": did}, {"$set": body.model_dump()})
-    return {**d, **body.model_dump()}
+    await own("email_domains", user["user_id"], did)
+    raise HTTPException(409, "O rastreamento é configurado pelo administrador no servidor Postal")
 
 
 @router.delete("/domains/{did}")
 async def delete_domain(did: str, user=Depends(require_member)):
-    d = await own("email_domains", user["user_id"], did)
-    try:
-        await get_provider().delete_domain(d["provider_id"])
-    except ProviderError as e:
-        if e.status != 404:
-            raise provider_http(e)
+    await own("email_domains", user["user_id"], did)
     await db.email_domains.delete_one({"id": did})
     return {"ok": True}
 

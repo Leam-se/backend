@@ -1,15 +1,13 @@
 """Public Email API v1 (API-key auth) and the sending provider's delivery webhook."""
 import hashlib
+import hmac
 import json
-import os
 import time
 from collections import defaultdict, deque
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from pymongo.errors import DuplicateKeyError
-from svix.webhooks import Webhook, WebhookVerificationError
-
 from lib.db import db
 from lib.email_service import STATUS_RANK, emit, enqueue_email, now, public_email, start_run
 
@@ -91,59 +89,97 @@ async def v1_domains(key=Depends(api_key)):
             async for d in db.email_domains.find({"account": key["account"]})]
 
 
-# ---------------- provider webhook (Resend → xesma) ----------------
-MAP = {"email.delivered": ("delivered", "email.delivered"), "email.bounced": ("bounced", "email.bounced"),
-       "email.complained": ("complained", "email.complained"), "email.failed": ("failed", "email.failed"),
-       "email.delivery_delayed": ("delayed", "email.delivery_delayed"), "email.opened": ("opened", "email.opened"),
-       "email.clicked": ("clicked", "email.clicked"), "email.suppressed": ("failed", "email.failed")}
+# ---------------- Postal delivery webhook ----------------
+POSTAL_STATUS_MAP = {
+    "sent": ("delivered", "email.delivered"),
+    "messagesent": ("delivered", "email.delivered"),
+    "messagedelivered": ("delivered", "email.delivered"),
+    "delayed": ("delayed", "email.delivery_delayed"),
+    "messagedelayed": ("delayed", "email.delivery_delayed"),
+    "deliveryfailed": ("failed", "email.failed"),
+    "messagedeliveryfailed": ("failed", "email.failed"),
+    "held": ("delayed", "email.delivery_delayed"),
+    "messageheld": ("delayed", "email.delivery_delayed"),
+}
 
 
-async def webhook_secret() -> str:
-    cfg = await db.provider_config.find_one({"_id": "resend"}) or {}
-    return os.environ.get("RESEND_WEBHOOK_SECRET") or cfg.get("webhook_secret", "")
+def postal_event(payload: dict) -> tuple[str, dict, str] | None:
+    message = payload.get("message") or payload.get("original_message") or {}
+    if not isinstance(message, dict):
+        return None
+    event = str(payload.get("event") or payload.get("type") or "").replace("_", "").lower()
+    status = str(payload.get("status") or "").replace("_", "").lower()
+    original = payload.get("original_message")
+    if (isinstance(original, dict) and payload.get("bounce")) or "messagebounced" in event:
+        if isinstance(original, dict):
+            return "bounced", original, "email.bounced"
+    if payload.get("url") and message:
+        return "clicked", message, "email.clicked"
+    if payload.get("ip_address") and message:
+        return "opened", message, "email.opened"
+    mapped = POSTAL_STATUS_MAP.get(event) or POSTAL_STATUS_MAP.get(status)
+    if mapped:
+        return mapped[0], message, mapped[1]
+    return None
 
 
-@router.post("/email-provider/webhook", status_code=204)
-async def provider_webhook(request: Request):
+@router.post("/email-provider/webhook/{token}", status_code=204)
+async def postal_webhook(token: str, request: Request):
+    config = await db.provider_config.find_one({"_id": "postal"}, {"webhook_token_hash": 1})
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    if not config or not config.get("webhook_token_hash") or not hmac.compare_digest(
+        token_hash, config["webhook_token_hash"]
+    ):
+        raise HTTPException(401, "Webhook token inválido")
+
     raw = await request.body()
-    secret = await webhook_secret()
-    if not secret:
-        raise HTTPException(503, "Webhook do provedor não configurado")
     try:
-        Webhook(secret).verify(raw, dict(request.headers))
-    except WebhookVerificationError:
-        raise HTTPException(400, "Assinatura inválida")
+        payload = json.loads(raw)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise HTTPException(400, "Payload Postal inválido") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "Payload Postal inválido")
+
+    event = postal_event(payload)
+    if event is None:
+        return Response(status_code=204)
+    status, message, out_event = event
+    tag = str(message.get("tag") or "")
+    email = None
+    if tag:
+        email = await db.emails.find_one({"id": tag})
+    if email is None and message.get("message_id"):
+        email = await db.emails.find_one({"provider_id": message["message_id"]})
+    if email is None:
+        raise HTTPException(404, "Mensagem Postal não encontrada")
+
     try:
-        await db.provider_events.insert_one({"_id": request.headers.get("svix-id"), "at": now()})
+        event_id = hashlib.sha256(raw).hexdigest()
+        await db.provider_events.insert_one({"_id": f"postal:{event_id}", "at": now()})
     except DuplicateKeyError:
         return Response(status_code=204)
-    ev = json.loads(raw)
-    t, data = ev.get("type", ""), ev.get("data", {})
-    if t == "domain.updated":
-        st = data.get("status")
-        if st:
-            await db.email_domains.update_one({"provider_id": data.get("id")}, {"$set": {"status": st}})
-        return Response(status_code=204)
-    if t not in MAP:
-        return Response(status_code=204)
-    e = await db.emails.find_one({"provider_id": data.get("email_id")})
-    if not e:
-        return Response(status_code=204)
-    status, out_event = MAP[t]
-    detail = (data.get("bounce") or {}).get("message") or (data.get("click") or {}).get("link") or ""
+
+    detail = str(payload.get("details") or payload.get("url") or "")
     upd: dict = {"updated_at": now()}
-    if t == "email.opened":
+    if status == "opened":
         upd["opened"] = True
-    if t == "email.clicked":
+    if status == "clicked":
         upd["clicked"] = upd["opened"] = True
-    if STATUS_RANK.get(status, 0) >= STATUS_RANK.get(e["status"], 0):
+    if STATUS_RANK.get(status, 0) >= STATUS_RANK.get(email["status"], 0):
         upd["status"] = status
-    if status in ("bounced", "complained", "failed") and detail:
+    if status in ("bounced", "failed") and detail:
         upd["error"] = detail
-    await db.emails.update_one({"id": e["id"]}, {"$set": upd, "$push": {"events": {"type": status, "at": now(), "detail": detail}}})
-    if status in ("bounced", "complained"):
-        for rc in data.get("to", []):
-            await db.email_suppressions.update_one({"account": e["account"], "email": rc.lower()},
-                                                   {"$set": {"reason": status, "at": now()}}, upsert=True)
-    await emit(e["account"], out_event, {**public_email(e), "status": upd.get("status", e["status"]), "detail": detail})
+    await db.emails.update_one(
+        {"id": email["id"]},
+        {"$set": upd, "$push": {"events": {"type": status, "at": now(), "detail": detail}}},
+    )
+    if status == "bounced":
+        recipient = str(message.get("to") or "").lower()
+        if recipient:
+            await db.email_suppressions.update_one(
+                {"account": email["account"], "email": recipient},
+                {"$set": {"reason": status, "at": now()}},
+                upsert=True,
+            )
+    await emit(email["account"], out_event, {**public_email(email), "status": upd.get("status", email["status"]), "detail": detail})
     return Response(status_code=204)

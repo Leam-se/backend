@@ -17,7 +17,7 @@ import httpx
 from fastapi import HTTPException
 
 from lib.db import db
-from lib.email_provider import ProviderError, get_provider
+from lib.email_provider import ProviderError, get_email_api_provider
 
 logger = logging.getLogger("email_service")
 
@@ -51,6 +51,28 @@ async def free_domain_id(account: str) -> str | None:
     return d["id"] if d else None
 
 
+async def prepare_postal_domain(domain: dict) -> dict:
+    if domain.get("provider") == "postal":
+        return domain
+    update = {
+        "provider": "postal",
+        "provider_id": None,
+        "status": "pending_setup",
+        "records": [],
+        "legacy_records": domain.get("records", []),
+        "region": None,
+        "open_tracking": False,
+        "click_tracking": False,
+        "dmarc": None,
+        "verified_at": None,
+    }
+    await db.email_domains.update_one(
+        {"id": domain["id"], "account": domain["account"]},
+        {"$set": update},
+    )
+    return {**domain, **update}
+
+
 async def overdue(account: str) -> bool:
     return bool(await db.email_invoices.find_one({"account": account, "status": "open", "due_at": {"$lt": now()}}))
 
@@ -63,9 +85,14 @@ async def enqueue_email(account: str, sender: str, to: list[str], subject: str, 
     if not EMAIL_RE.match(addr):
         raise HTTPException(422, "Remetente inválido")
     dom_name = addr.split("@", 1)[1]
+    postal = await db.provider_config.find_one({"_id": "postal"}, {"last_test_at": 1})
+    if not postal or not postal.get("last_test_at"):
+        raise HTTPException(503, "O servidor Postal ainda não foi configurado e testado pelo administrador")
     domain = await db.email_domains.find_one({"account": account, "name": dom_name})
     if not domain:
         raise HTTPException(403, f"O domínio {dom_name} não pertence a esta conta")
+    if domain.get("provider") != "postal":
+        raise HTTPException(403, "Este domínio ainda não foi configurado no Postal da Xesma")
     if domain.get("status") != "verified":
         raise HTTPException(403, f"O domínio {dom_name} ainda não foi verificado (SPF/DKIM)")
     rcpts = list(dict.fromkeys(t.strip().lower() for t in to if t.strip()))
@@ -184,8 +211,16 @@ async def send_one(e: dict) -> None:
             payload[k] = e[k]
     attempts = e["attempts"] + 1
     try:
-        pid = await get_provider().send(payload, e["id"])
+        provider = await get_email_api_provider()
+        pid = await provider.send(payload, e["id"])
     except ProviderError as err:
+        if err.ambiguous:
+            await db.emails.update_one({"id": e["id"]}, {
+                "$set": {"status": "delayed", "attempts": attempts, "response_code": err.status, "error": err.message,
+                         "updated_at": now()},
+                "$push": {"events": {"type": "delayed", "at": now(), "detail": err.message}}})
+            await emit(e["account"], "email.delivery_delayed", {**public_email(e), "status": "delayed", "error": err.message})
+            return
         if err.retryable and attempts < MAX_ATTEMPTS:
             await db.emails.update_one({"id": e["id"]}, {
                 "$set": {"status": "queued", "attempts": attempts, "response_code": err.status, "error": err.message,
